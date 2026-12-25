@@ -16,6 +16,7 @@ func main() {
 	proxiesFlag := flag.String("proxies", "", "Comma-separated list of upstream proxies (e.g. user:pass@host:8080,http://host2:8080)")
 	proxiesFile := flag.String("file", "", "File with one proxy per line (alternative to -proxies)")
 	cooldown := flag.Duration("cooldown", 60*time.Second, "How long a burned proxy is skipped before being retried")
+	allowPrivate := flag.Bool("allow-private", false, "Forward requests to private and internal addresses too")
 	flag.Parse()
 
 	if *proxiesFile != "" && *proxiesFlag != "" {
@@ -45,6 +46,7 @@ func main() {
 	}
 
 	proxy := NewProxy(proxies, *cooldown)
+	proxy.AllowPrivate = *allowPrivate
 
 	log.Printf("rotational listening on %s, rotating through %d upstream proxies (cooldown: %s)", *listen, len(proxies), *cooldown)
 	for _, p := range proxies {

@@ -2,12 +2,14 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync/atomic"
@@ -160,7 +162,9 @@ func TestProxyConnect(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	proxy := httptest.NewServer(NewProxy([]*url.URL{mustParse(upstream.URL)}, time.Minute))
+	rotational := NewProxy([]*url.URL{mustParse(upstream.URL)}, time.Minute)
+	rotational.AllowPrivate = true // the target runs on loopback
+	proxy := httptest.NewServer(rotational)
 	defer proxy.Close()
 
 	// Connect through rotational using CONNECT
@@ -719,5 +723,69 @@ func TestProxyRejectsNonProxyRequest(t *testing.T) {
 	}
 	if p.upstreams[0].isBurned() {
 		t.Error("upstream burned by a non-proxy request")
+	}
+}
+
+func TestProxyRefusesPrivateTargets(t *testing.T) {
+	var reached atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached.Add(1)
+	}))
+	defer upstream.Close()
+
+	names := map[string][]netip.Addr{
+		"public.test":  {netip.MustParseAddr("93.184.216.34")},
+		"private.test": {netip.MustParseAddr("192.168.0.50")},
+		"mixed.test":   {netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("10.0.0.1")},
+	}
+	rotational := NewProxy([]*url.URL{mustParse(upstream.URL)}, time.Minute)
+	rotational.lookup = func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		if addrs, ok := names[host]; ok {
+			return addrs, nil
+		}
+		return nil, fmt.Errorf("no such host")
+	}
+
+	tests := []struct {
+		host string
+		want int
+	}{
+		{"public.test", http.StatusOK},
+		{"93.184.216.34", http.StatusOK},
+		{"private.test", http.StatusForbidden},
+		{"mixed.test", http.StatusForbidden},
+		{"unknown.test", http.StatusForbidden},
+		{"127.0.0.1", http.StatusForbidden},
+		{"10.1.2.3", http.StatusForbidden},
+		{"100.64.0.1", http.StatusForbidden},
+		{"169.254.169.254", http.StatusForbidden},
+		{"0.0.0.0", http.StatusForbidden},
+		{"[::1]", http.StatusForbidden},
+		{"[::ffff:192.168.0.50]", http.StatusForbidden},
+		{"[fd00::1]", http.StatusForbidden},
+	}
+	for _, tt := range tests {
+		for _, method := range []string{http.MethodGet, http.MethodConnect} {
+			t.Run(method+" "+tt.host, func(t *testing.T) {
+				before := reached.Load()
+				var r *http.Request
+				if method == http.MethodConnect {
+					if tt.want == http.StatusOK {
+						t.Skip("a tunnel needs a real connection, see TestProxyConnect")
+					}
+					r = httptest.NewRequest(method, tt.host+":443", nil)
+				} else {
+					r = httptest.NewRequest(method, "http://"+tt.host+":8080/", nil)
+				}
+				w := httptest.NewRecorder()
+				rotational.ServeHTTP(w, r)
+				if w.Code != tt.want {
+					t.Errorf("status %d, want %d", w.Code, tt.want)
+				}
+				if tt.want == http.StatusForbidden && reached.Load() != before {
+					t.Error("the upstream was asked for a refused target")
+				}
+			})
+		}
 	}
 }
