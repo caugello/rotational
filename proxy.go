@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync/atomic"
@@ -40,12 +42,16 @@ type Proxy struct {
 	upstreams []*upstream
 	counter   atomic.Uint64
 	cooldown  time.Duration
+
+	// AllowPrivate lets requests to private and internal addresses through.
+	AllowPrivate bool
+	lookup       func(ctx context.Context, network, host string) ([]netip.Addr, error)
 }
 
 // NewProxy creates a Proxy that rotates through the given upstream proxy URLs.
 // cooldown is how long a burned proxy is skipped before being retried.
 func NewProxy(proxyURLs []*url.URL, cooldown time.Duration) *Proxy {
-	p := &Proxy{cooldown: cooldown}
+	p := &Proxy{cooldown: cooldown, lookup: net.DefaultResolver.LookupNetIP}
 	for _, u := range proxyURLs {
 		p.upstreams = append(p.upstreams, &upstream{
 			url: u,
@@ -71,6 +77,44 @@ func (p *Proxy) next() *upstream {
 	return p.upstreams[start]
 }
 
+// sharedAddressSpace is carrier-grade NAT (RFC 6598), which netip does not count as private.
+var sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10")
+
+func isPublic(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return addr.IsGlobalUnicast() && !addr.IsPrivate() && !sharedAddressSpace.Contains(addr)
+}
+
+// checkTarget refuses a target that is, or resolves to, anything but public
+// addresses, and one that does not resolve.
+func (p *Proxy) checkTarget(ctx context.Context, hostport string) error {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+
+	addrs := []netip.Addr{}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addrs = append(addrs, addr)
+	} else {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if addrs, err = p.lookup(ctx, "ip", host); err != nil {
+			return fmt.Errorf("target %s does not resolve", host)
+		}
+	}
+	if len(addrs) == 0 {
+		return fmt.Errorf("target %s does not resolve", host)
+	}
+	for _, addr := range addrs {
+		if !isPublic(addr) {
+			return fmt.Errorf("target %s is not a public address", host)
+		}
+	}
+	return nil
+}
+
 // ServeHTTP implements http.Handler.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Proxy requests carry an absolute URI; anything else (health checks,
@@ -78,6 +122,18 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodConnect && !r.URL.IsAbs() {
 		http.Error(w, "this is a forward proxy: absolute URI required", http.StatusBadRequest)
 		return
+	}
+
+	if !p.AllowPrivate {
+		target := r.Host
+		if r.Method != http.MethodConnect {
+			target = r.URL.Host
+		}
+		if err := p.checkTarget(r.Context(), target); err != nil {
+			log.Printf("refused %s %s: %v", r.Method, target, err)
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
 	}
 
 	up := p.next()

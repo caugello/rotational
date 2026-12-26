@@ -87,6 +87,7 @@ Bare entries (no scheme) default to `http://`.
 | `-proxies`  |         | Comma-separated list of upstream proxies                 |
 | `-file`     |         | File with one proxy per line (alternative to `-proxies`) |
 | `-cooldown` | `60s`   | How long a burned proxy is skipped before being retried  |
+| `-allow-private` | `false` | Forward requests to private and internal addresses too; without it they get a 403, as do names that resolve to one or not at all |
 
 ## Docker
 
